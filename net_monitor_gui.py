@@ -1,5 +1,5 @@
 """
-深大校园网断网自动重连工具 - GUI版 v4.7
+深大校园网断网自动重连工具 - GUI版 v4.8
 =========================================
 带图形界面的桌面应用程序
 - 可视化配置：学号、密码、检测间隔等
@@ -37,6 +37,11 @@ try:
 except ImportError:
     subprocess.check_call([sys.executable, "-m", "pip", "install", "requests", "-q"])
     import requests
+
+from connectivity import (
+    NetworkStatus, SRUN_BASE_URL, SRUN_CALLBACK, check_network,
+    next_check_delay, probe_network, should_reconnect,
+)
 
 # ── 资源路径辅助（PyInstaller 单文件兼容）──
 def resource_path(relative_path: str) -> str:
@@ -167,13 +172,8 @@ LOG_FILE = os.path.join(APP_DIR, "net_monitor.log")
 DAEMON_STOP_FILE = os.path.join(APP_DIR, "net_monitor_daemon.stop")
 DAEMON_PID_FILE = os.path.join(APP_DIR, "net_monitor_daemon.pid")
 
-PING_TARGET = "223.5.5.5"
-HTTP_TEST_URL = "http://www.baidu.com"
-PING_TIMEOUT = 5
-HTTP_TIMEOUT = 8
+ROUTE_TARGET = "223.5.5.5"
 
-SRUN_BASE_URL = "http://net.szu.edu.cn"
-SRUN_CALLBACK = "jQueryCallback"
 SRUN_AC_ID = "12"
 SRUN_N = "200"
 SRUN_TYPE = "1"
@@ -308,7 +308,7 @@ def get_local_ip():
     # 方式2：传统方式连阿里DNS
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect((PING_TARGET, 80))
+        s.connect((ROUTE_TARGET, 80))
         ip = s.getsockname()[0]
         s.close()
         return ip
@@ -779,74 +779,6 @@ def run_background_task_now():
 
 
 # ══════════════════════════════════════════════════
-#   网络检测
-# ══════════════════════════════════════════════════
-
-def check_network_ping():
-    try:
-        r = _run_text_command(
-            ["ping", "-n", "1", "-w", str(PING_TIMEOUT * 1000), PING_TARGET],
-            timeout=PING_TIMEOUT + 2,
-        )
-        return r.returncode == 0
-    except Exception:
-        return False
-
-
-def check_network_http():
-    """
-    HTTP检测：校园网未认证时Captive Portal会把HTTP请求301跳转到认证页面。
-    所以检测时要禁止跟随跳转，只认200或204，拒绝3xx跳转（说明被门户拦截了）。
-    用微软的网络联通测试地址，正常互联网返回204，门户页面不会返回204。
-    """
-    # 方式1：严格模式（不跟随跳转），用于已知返回固定状态码的测试地址
-    strict_tests = [
-        ("http://www.msftconnecttest.com/connecttest.txt", 200),
-        ("http://connect.rom.miui.com/generate_204", 204),
-    ]
-    for url, expected_code in strict_tests:
-        try:
-            resp = requests.get(url, timeout=HTTP_TIMEOUT,
-                                allow_redirects=False)
-            if resp.status_code == expected_code:
-                # 额外校验：msft测试会返回固定内容
-                if "msftconnecttest" in url:
-                    if "Microsoft Connect Test" in resp.text:
-                        return True
-                else:
-                    return True
-        except Exception:
-            continue
-
-    # 方式2：宽松模式（跟随跳转），验证最终页面内容
-    # 有些测试URL会被302跳转（如baidu http→https），所以跟随跳转后验证内容
-    content_tests = [
-        ("http://www.baidu.com", "baidu"),
-    ]
-    for url, keyword in content_tests:
-        try:
-            resp = requests.get(url, timeout=HTTP_TIMEOUT,
-                                allow_redirects=True)
-            if resp.status_code == 200 and keyword in resp.text.lower():
-                return True
-        except Exception:
-            continue
-
-    return False
-
-
-def check_network():
-    """
-    综合检测：必须HTTP检测通过才算真正在线（能访问互联网）。
-    单纯ping通不代表校园网已认证——Captive Portal会放行ICMP但拦截HTTP。
-    """
-    # VPN/代理常会屏蔽 ICMP，不能把 ping 失败当成断网依据。
-    if check_network_http():
-        return True
-    return False
-
-
-# ══════════════════════════════════════════════════
 #   SRUN 加密算法
 # ══════════════════════════════════════════════════
 
@@ -1137,21 +1069,23 @@ def run_daemon_monitor(run_once=False):
                     else:
                         write_log(tr('🔓 已关闭锁屏防睡眠'))
 
-            is_online = check_network()
-            if is_online:
+            status = probe_network()
+            if status is NetworkStatus.ONLINE:
                 consecutive_failures = 0
                 write_log(tr('✅ 网络正常'))
             else:
                 consecutive_failures += 1
                 write_log(tr('❌ 网络异常 (第{0}次)', consecutive_failures))
-                if consecutive_failures >= 2 and cfg.get("auto_login_enabled", True):
+                if status is NetworkStatus.SIGN_IN_REQUIRED:
+                    write_log(tr('校园网需要登录'))
+                if not run_once and should_reconnect(status, consecutive_failures, cfg):
                     if _daemon_auto_reconnect(cfg, write_log):
                         consecutive_failures = 0
 
             if run_once:
                 return 0 if consecutive_failures == 0 else 2
 
-            interval = cfg.get("check_interval", 600)
+            interval = next_check_delay(cfg.get("check_interval", 600), status, consecutive_failures, cfg)
             next_time = datetime.datetime.now() + timedelta(seconds=interval)
             write_log(tr('💤 下次检测: {0}', next_time.strftime('%H:%M:%S')))
             if not sleep_interruptible(interval, stop_checker=_daemon_stop_requested):
@@ -1178,12 +1112,14 @@ class NetMonitorApp(tk.Tk):
         self.cfg = load_config()
         self.monitoring = False
         self.stop_event = threading.Event()
+        self.check_now = threading.Event()
+        self.manual_check_pending = False
         self.consecutive_failures = 0
         self.total_checks = 0
         self.success_count = 0
 
         # 窗口设置
-        self.title(tr('深大校园网自动重连工具 v4.7'))
+        self.title(tr('深大校园网自动重连工具 v4.8'))
         self.geometry("800x780")
         self.minsize(760, 680)
         self.configure(bg=C_BG)
@@ -1817,26 +1753,42 @@ class NetMonitorApp(tk.Tk):
     # ── 手动操作 ──
 
     def _manual_check(self):
-        """立即执行一次网络检测"""
-        self._log_to_ui(tr('🔍 手动检测网络...'), "info")
-        threading.Thread(target=self._do_single_check, daemon=True).start()
+        if self.monitoring:
+            # Wake the existing worker. Never run a second sign-in loop.
+            self.check_now.set()
+        elif not self.manual_check_pending:
+            self.manual_check_pending = True
+            self._log_to_ui(tr('🔍 手动检测网络...'), "info")
+            threading.Thread(target=self._do_single_check, daemon=True).start()
 
     def _do_single_check(self):
-        is_ok = check_network()
-        if is_ok:
-            self._log_to_ui(tr('✅ 网络连通正常'), "ok")
-            self.after(0, lambda: (
-                self.net_status_label.config(text=tr('✅ 在线'), fg=C_OK),
-                self.fail_count_label.config(text="0", fg=C_TEXT),
-                self._draw_status("running_ok", tr('监控中 · 正常'))
-            ))
-        else:
-            self._log_to_ui(tr('❌ 网络不可达'), "err")
-            self.after(0, lambda: (
-                self.net_status_label.config(text=tr('❌ 断网'), fg=C_ERR),
-                self._draw_status("running_warn", tr('监控中 · 异常'))
-            ))
-        beep(1200 if is_ok else 800, 200)
+        status = probe_network()
+
+        def finish():
+            self.manual_check_pending = False
+            if self.monitoring:
+                return
+            online = status is NetworkStatus.ONLINE
+            message = tr('✅ 网络连通正常') if online else tr('❌ 网络不可达')
+            if status is NetworkStatus.SIGN_IN_REQUIRED:
+                message = tr('校园网需要登录')
+            self._log_to_ui(message, "ok" if online else "err")
+            self._show_network(status, 0)
+
+        self.after(0, finish)
+        beep(1200 if status is NetworkStatus.ONLINE else 800, 200)
+
+    def _show_network(self, status, failures, stop=None):
+        if stop is not None and stop.is_set():
+            return
+        online = status is NetworkStatus.ONLINE
+        self.net_status_label.config(text=tr('✅ 在线') if online else tr('❌ 断网'),
+                                     fg=C_OK if online else C_ERR)
+        self.fail_count_label.config(text=str(failures), fg=C_ERR if failures else C_TEXT)
+        if self.monitoring:
+            self._draw_status("running_ok" if online else "running_warn",
+                              tr('监控中 · 正常') if online else tr('监控中 · 异常'))
+            self.stats_label.config(text=tr('检测 {0} 次 | 成功 {1} 次', self.total_checks, self.success_count))
 
     def _manual_login(self):
         """手动触发一次校园网认证"""
@@ -1913,16 +1865,18 @@ class NetMonitorApp(tk.Tk):
                 tr('检测到系统可能开启了 VPN！\n\n程序已启用 VPN 兼容模式：网络检测不再依赖 ping，校园网认证请求会直连 SRUN 并绕过系统代理。\n\n如果你的 VPN 客户端强制拦截校园网内网地址，请在 VPN 中把 net.szu.edu.cn / 172.31.63.36 加入直连规则。'))
 
         self.monitoring = True
-        self.stop_event.clear()
+        self.stop_event = threading.Event()
+        self.check_now = threading.Event()
         self.consecutive_failures = 0
 
         # 更新UI状态
         self.start_btn.config(state=tk.DISABLED, bg=C_TEXT_DIM)
         self.stop_btn.config(state=tk.NORMAL, bg=C_ERR)
-        self._draw_status("running_ok", tr('监控中启动...'))
+        self.net_status_label.config(text="--", fg=C_TEXT_DIM)
+        self._draw_status("idle", tr('监控中启动...'))
 
         # 启动监控线程
-        thread = threading.Thread(target=self._monitor_loop, daemon=True)
+        thread = threading.Thread(target=self._monitor_loop, args=(self.stop_event, self.check_now), daemon=True)
         thread.start()
 
         self._write_log(tr('🚀 监控已启动'), "accent")
@@ -1938,10 +1892,12 @@ class NetMonitorApp(tk.Tk):
     def _stop_monitoring(self):
         self.monitoring = False
         self.stop_event.set()
+        self.check_now.set()
 
         self.start_btn.config(state=tk.NORMAL, bg=C_OK)
         self.stop_btn.config(state=tk.DISABLED, bg=C_TEXT_DIM)
         self._draw_status("idle", tr('已停止'))
+        self.fail_count_label.config(text="0", fg=C_TEXT)
         self.net_status_label.config(text="--", fg=C_TEXT_DIM)
         self.next_check_label.config(text="--:--:--")
         self.progress_var.set(0)
@@ -1955,9 +1911,7 @@ class NetMonitorApp(tk.Tk):
 
     # ── 监控主循环（后台线程） ──
 
-    def _monitor_loop(self):
-        interval = self.cfg.get("check_interval", 600)
-        tick = 0
+    def _monitor_loop(self, stop, check_now):
         sleep_prevention_active = False
 
         if self.cfg.get("prevent_sleep_enabled", True):
@@ -1967,64 +1921,56 @@ class NetMonitorApp(tk.Tk):
             else:
                 self._write_log(tr('⚠️ 无法启用锁屏防睡眠，请检查系统权限'), "warn")
 
-        while self.monitoring and not self.stop_event.is_set():
+        while not stop.is_set():
             if sleep_prevention_active:
                 set_system_sleep_prevention(True)
 
-            start_time = time.time()
-
-            # 执行检测
-            is_online = check_network()
+            status = probe_network()
+            if stop.is_set():
+                break
             self.total_checks += 1
-
-            if is_online:
+            if status is NetworkStatus.ONLINE:
                 self.success_count += 1
                 self.consecutive_failures = 0
                 self._write_log(tr('✅ 网络正常'), "ok")
-                self.after(0, lambda: [
-                    self.net_status_label.config(text=tr('✅ 在线'), fg=C_OK),
-                    self.fail_count_label.config(text="0", fg=C_TEXT),
-                    self._draw_status("running_ok", tr('监控中 · 正常')),
-                    self.stats_label.config(text=tr('检测 {0} 次 | 成功 {1} 次', self.total_checks, self.success_count))
-                ])
             else:
                 self.consecutive_failures += 1
-                cf = self.consecutive_failures
-                self._write_log(tr('❌ 网络异常 (第{0}次)', cf), "err")
+                self._write_log(tr('❌ 网络异常 (第{0}次)', self.consecutive_failures), "err")
+                if status is NetworkStatus.SIGN_IN_REQUIRED:
+                    self._write_log(tr('校园网需要登录'), "warn")
                 beep(1000, 500)
+            self.after(0, self._show_network, status, self.consecutive_failures, stop)
 
-                self.after(0, lambda c=cf: [
-                    self.net_status_label.config(text=tr('❌ 断网'), fg=C_ERR),
-                    self.fail_count_label.config(text=str(c), fg=C_ERR),
-                    self._draw_status("running_warn", tr('监控中 · 异常')),
-                ])
+            if should_reconnect(status, self.consecutive_failures, self.cfg):
+                user = self.cfg.get("username", "")
+                pwd = self.cfg.get("password", "")
+                if user and pwd:
+                    self._handle_auto_reconnect(user, pwd, stop)
 
-                # 自动重连
-                if cf >= 2 and self.cfg.get("auto_login_enabled", True):
-                    user = self.cfg.get("username", "")
-                    pwd = self.cfg.get("password", "")
-                    if user and pwd:
-                        self._handle_auto_reconnect(user, pwd)
-
-            # 倒计时更新
-            remaining = interval
-            step = 1.0
-            while remaining > 0 and self.monitoring and not self.stop_event.is_set():
-                time.sleep(min(step, remaining))
-                remaining -= step
-                progress_pct = ((interval - remaining) / interval) * 100
-                next_dt = datetime.datetime.now() + timedelta(seconds=int(remaining))
-                self.after(0, lambda p=progress_pct, n=next_dt.strftime("%H:%M:%S"), r=int(remaining): [
-                    self.progress_var.set(p),
-                    self.next_check_label.config(text=n),
-                ])
+            # Coalesce clicks during checking or authentication into this cycle.
+            check_now.clear()
+            interval = next_check_delay(self.cfg.get("check_interval", 600), status,
+                                        self.consecutive_failures, self.cfg)
+            next_dt = datetime.datetime.now() + timedelta(seconds=interval)
+            for elapsed in range(interval):
+                if stop.is_set():
+                    break
+                self.after(0, self._show_countdown, stop, elapsed * 100 / interval,
+                           next_dt.strftime("%H:%M:%S"))
+                if check_now.wait(1):
+                    break
 
         if sleep_prevention_active:
             set_system_sleep_prevention(False)
             self._write_log(tr('🔓 已恢复系统睡眠策略'), "info")
 
 
-    def _handle_auto_reconnect(self, user, pwd):
+    def _show_countdown(self, stop, progress, next_time):
+        if not stop.is_set():
+            self.progress_var.set(progress)
+            self.next_check_label.config(text=next_time)
+
+    def _handle_auto_reconnect(self, user, pwd, stop):
         max_tries = self.cfg.get("reconnect_retries", 3)
         wait_sec = self.cfg.get("reconnect_wait_seconds", 20)
 
@@ -2035,21 +1981,27 @@ class NetMonitorApp(tk.Tk):
             self._write_log(msg)
 
         for attempt in range(1, max_tries + 1):
+            if stop.is_set():
+                return
             self._write_log(tr('▶ 第 {0}/{1} 次认证尝试...', attempt, max_tries), "info")
 
             client = SZUSrunClient(user, pwd, log_cb)
             client.token = None
             client.refresh_ip()
+            if stop.is_set():
+                return
             result = client.do_login()
 
             if result["success"]:
                 self._write_log(tr('⏳ 等待 {0}s 验证网络...', wait_sec), "info")
-                time.sleep(wait_sec)
-                if check_network():
+                if stop.wait(wait_sec):
+                    return
+                if check_network() and not stop.is_set():
                     self._write_log(f"\n{'='*40}", "ok")
                     self._write_log(tr('🎉 网络恢复！认证成功！'), "ok")
                     self._write_log(f"{'='*40}\n", "ok")
                     self.consecutive_failures = 0
+                    self.after(0, self._show_network, NetworkStatus.ONLINE, 0, stop)
                     beep(1200, 200)
                     time.sleep(0.1)
                     beep(1500, 300)
@@ -2058,7 +2010,8 @@ class NetMonitorApp(tk.Tk):
                 if attempt < max_tries:
                     w = min(wait_sec, 15)
                     self._write_log(tr('⏳ 等 {0}s 重试...', w), "warn")
-                    time.sleep(w)
+                    if stop.wait(w):
+                        return
 
         self._write_log(tr('😞 已尝试 {0} 次未恢复，请手动检查', max_tries), "err")
         self._write_log(tr('  → 是否连接了 SZU_WLAN？账号密码正确？'), "warn")

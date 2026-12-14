@@ -22,7 +22,7 @@ class PortablePackageTests(unittest.TestCase):
             (root / "net_monitor_config.example.json").write_text(json.dumps({"username": "", "password": ""}), encoding="utf-8")
             (root / "net_monitor_config.json").write_text('{"password":"do-not-package"}', encoding="utf-8")
             (root / "net_monitor.log").write_text("private log", encoding="utf-8")
-            assets = release.create_assets(root, root / "app.exe", root / "out", "en", "v4.7", "a" * 40)
+            assets = release.create_assets(root, root / "app.exe", root / "out", "en", "v4.8", "a" * 40)
             with zipfile.ZipFile(assets[1]) as package:
                 self.assertEqual(set(package.namelist()), {
                     "SZU-Net-Monitor-EN/SZU-Net-Monitor-EN.exe", "SZU-Net-Monitor-EN/LICENSE",
@@ -40,7 +40,7 @@ class PortablePackageTests(unittest.TestCase):
             root = Path(folder)
             (root / "net_monitor_config.example.json").write_text('{"username":"synthetic-account","password":""}', encoding="utf-8")
             with self.assertRaises(ValueError):
-                release.create_assets(root, root / "app.exe", root / "out", "cn", "v4.7", "a" * 40)
+                release.create_assets(root, root / "app.exe", root / "out", "cn", "v4.8", "a" * 40)
 
 
 if __name__ == "__main__":

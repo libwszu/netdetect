@@ -34,7 +34,7 @@ def create_assets(root, executable, output, edition, tag, source_sha):
     if sample.get("username") or sample.get("password"):
         raise ValueError("The configuration example must not contain credentials")
     if not re.fullmatch(r"v\d+\.\d+(?:\.\d+)?(?:[-.][A-Za-z0-9]+)*", tag):
-        raise ValueError("Use a version tag such as v4.7 or v4.7.1")
+        raise ValueError("Use a version tag such as v4.8 or v4.8.1")
     if not re.fullmatch(r"[a-f0-9]{40}", source_sha):
         raise ValueError("A full source commit SHA is required")
     output.mkdir(parents=True, exist_ok=True)
@@ -47,7 +47,9 @@ def create_assets(root, executable, output, edition, tag, source_sha):
 1. 将 ZIP 完整解压到自己的可写文件夹，不要直接在压缩包中运行。
 2. 双击 SZU-Net-Monitor-CN.exe。无需安装 Python。
 3. 打开“账号设置”，填写自己的校园网账号和密码，保存设置。
-4. 点击“启动监控”；程序只适用于对应的深大校园网。
+4. 点击“启动监控”。启用自动重连后，检测到需要登录就会尝试认证。
+5. 监控中点击“立即检测网络”可提前检测并触发重连。停止监控后，该按钮只检查状态。
+升级时请退出旧版和后台守护，保留原目录的 net_monitor_config.json。
 
 账号密码以明文保存在程序旁的 net_monitor_config.json 中，日志也保存在本机。
 请勿共享自己的配置和日志。发布包只含空白配置示例，不含任何个人账号。
@@ -68,7 +70,9 @@ def create_assets(root, executable, output, edition, tag, source_sha):
 1. Extract the ZIP into a folder you can write to. Do not run inside the ZIP.
 2. Double-click SZU-Net-Monitor-EN.exe. Python is not required.
 3. In Settings, enter your own campus account and password, then save.
-4. Select Start monitoring. This app is for the configured SZU campus network.
+4. Select Start monitoring. Enable automatic sign-in to reconnect when prompted by SZU.
+5. Check now can trigger sign-in while monitoring. When stopped, it only checks connectivity.
+Before upgrading, stop the old app and background monitor. Keep net_monitor_config.json.
 
 Credentials are stored in plain text in net_monitor_config.json next to the app.
 Logs also stay on your device. Do not share your personal configuration or logs.
@@ -84,6 +88,25 @@ System requirements: 64-bit Windows 10 / 11.
 
 Built from public source. Offline tests and packaged startup checks are performed; live campus authentication is not exercised.
 """
+    if tag == "v4.8":
+        if edition == "cn":
+            notes = """修复校园网需要登录时仍显示在线、自动重连未触发的问题。
+
+- 结合深大 SRUN 会话状态和 HTTPS 外网响应判断是否在线，拒绝登录页和误导性的系统连通测试结果。
+- 开启自动重连并配置账号后，明确需要登录时立即尝试认证。普通断网先等待 3 秒复查。
+- 监控中点击“立即检测网络”可触发重连。登录成功后再次验证外网并刷新状态。
+- 升级前请退出旧版和后台守护，保留原目录的 `net_monitor_config.json`。
+
+""" + notes
+        else:
+            notes = """Fixes a false Online status that prevented automatic sign-in at the campus portal.
+
+- The monitor checks the SZU SRUN session and verifies internet access over HTTPS.
+- With automatic sign-in enabled and credentials saved, an explicit campus sign-in prompt triggers an immediate attempt. Other failures get a second check after 3 seconds.
+- Check now can trigger sign-in during monitoring. The app verifies access again before showing Online.
+- Stop the old app and background monitor before upgrading. Keep `net_monitor_config.json` in place.
+
+""" + notes
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as package:
         prefix = settings["name"] + "/"
         package.write(app, prefix + app.name)
@@ -117,7 +140,7 @@ def validate_binary(executable, edition):
         path = Path(folder) / "modules.pyz"
         path.write_bytes(reader.extract(pyz))
         modules = set(ZlibArchiveReader(str(path)).toc)
-        assert {"tkinter", "requests", "i18n"} <= modules, "A required application module is missing"
+        assert {"tkinter", "requests", "i18n", "connectivity"} <= modules, "A required application module is missing"
         assert ("translations" in modules) == (edition == "en"), "Wrong language bundle"
         clean_env = {key: value for key, value in os.environ.items() if key not in ("PYTHONPATH", "PYTHONHOME")}
         clean_env["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")

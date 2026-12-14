@@ -110,7 +110,7 @@ class EditionTests(unittest.TestCase):
         with patch.object(gui, "load_config", return_value=config), \
              patch.object(gui, "_clear_daemon_stop_signal"), \
              patch.object(gui, "_daemon_stop_requested", return_value=False), \
-             patch.object(gui, "check_network", return_value=True), \
+             patch.object(gui, "probe_network", return_value=gui.NetworkStatus.ONLINE), \
              patch.object(gui, "write_log") as logger:
             self.assertEqual(gui.run_daemon_monitor(run_once=True), 0)
             text = " ".join(call.args[0] for call in logger.call_args_list)
@@ -123,7 +123,7 @@ class EditionTests(unittest.TestCase):
         output = io.StringIO()
         config = {**EMPTY_CONFIG, "language": "zh-CN" if IS_ENGLISH else "en", "prevent_sleep_enabled": False}
         with patch.object(cli, "load_config", return_value=config), \
-             patch.object(cli, "check_network", side_effect=KeyboardInterrupt), \
+             patch.object(cli, "probe_network", side_effect=KeyboardInterrupt), \
              patch.object(cli, "log", side_effect=print), \
              redirect_stdout(output):
             cli.main([])
@@ -152,7 +152,7 @@ class GuiTests(unittest.TestCase):
         self.patches.close()
 
     def test_gui_uses_fixed_language_despite_opposite_legacy_preference(self):
-        self.assertEqual(self.app.title(), "SZU Network Monitor v4.7" if IS_ENGLISH else "深大校园网自动重连工具 v4.7")
+        self.assertEqual(self.app.title(), "SZU Network Monitor v4.8" if IS_ENGLISH else "深大校园网自动重连工具 v4.8")
         self.assertNotIn("language_var", self.app.__dict__)
         if IS_ENGLISH:
             todo = list(self.app.winfo_children())

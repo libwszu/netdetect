@@ -1,7 +1,7 @@
 """
-深大校园网断网自动重连工具 v4.7
+深大校园网断网自动重连工具 v4.8
 ====================================
-- 每10分钟检测网络连通性（ping + HTTP双重检测）
+- 每10分钟检测网络连通性（校园网状态与 HTTPS 外网验证）
 - 断网后通过深澜SRUN API直接认证登录（无需浏览器！）
 - 适用于深圳大学教学办公区校园网认证系统
 - 纯Python实现，仅需 requests 依赖
@@ -31,18 +31,18 @@ except ImportError:
     ])
     import requests
 
+from connectivity import (
+    NetworkStatus, SRUN_BASE_URL, SRUN_CALLBACK, check_network,
+    next_check_delay, probe_network, should_reconnect,
+)
+
 # ========== 全局配置 ==========
 CHECK_INTERVAL = 600           # 检测间隔（秒），默认10分钟
-PING_TARGET = "223.5.5.5"     # ping目标（阿里DNS）
-HTTP_TEST_URL = "http://www.baidu.com"  # HTTP连通性测试地址
-PING_TIMEOUT = 5               # ping超时（秒）
-HTTP_TIMEOUT = 8               # HTTP超时（秒）
+ROUTE_TARGET = "223.5.5.5"     # 获取本机路由地址的备用目标
 LOG_FILE = "net_monitor.log"
 CONFIG_FILE = "net_monitor_config.json"
 
 # ── 深大SRUN认证系统常量 ──
-SRUN_BASE_URL = "http://net.szu.edu.cn"
-SRUN_CALLBACK = "jQueryCallback"
 SRUN_AC_ID = "12"
 SRUN_N = "200"
 SRUN_TYPE = "1"
@@ -169,7 +169,7 @@ def get_local_ip():
     # 方式2：传统方式连阿里DNS
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect((PING_TARGET, 80))
+        s.connect((ROUTE_TARGET, 80))
         ip = s.getsockname()[0]
         s.close()
         return ip
@@ -255,71 +255,6 @@ def detect_vpn():
         pass
 
     return (len(suspected) > 0, suspected)
-
-
-# ══════════════════════════════════════
-#  网络检测（双重机制）
-# ══════════════════════════════════════
-
-def check_network_ping():
-    """方式1：ping检测（快速，检测链路层）"""
-    try:
-        result = subprocess.run(
-            ["ping", "-n", "1", "-w", str(PING_TIMEOUT * 1000), PING_TARGET],
-            capture_output=True, text=True, timeout=PING_TIMEOUT + 2,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        return result.returncode == 0
-    except Exception:
-        return False
-
-
-def check_network_http():
-    """
-    HTTP检测：校园网Captive Portal未认证时会把HTTP请求301跳转到认证页面。
-    禁止跟随跳转，只认严格的200/204状态码，拒绝3xx（门户拦截）。
-    """
-    # 方式1：严格模式（不跟随跳转），用于已知返回固定状态码的测试地址
-    strict_tests = [
-        ("http://www.msftconnecttest.com/connecttest.txt", 200),
-        ("http://connect.rom.miui.com/generate_204", 204),
-    ]
-    for url, expected_code in strict_tests:
-        try:
-            resp = requests.get(url, timeout=HTTP_TIMEOUT, allow_redirects=False)
-            if resp.status_code == expected_code:
-                if "msftconnecttest" in url:
-                    if "Microsoft Connect Test" in resp.text:
-                        return True
-                else:
-                    return True
-        except Exception:
-            continue
-
-    # 方式2：宽松模式（跟随跳转），验证最终页面内容
-    content_tests = [
-        ("http://www.baidu.com", "baidu"),
-    ]
-    for url, keyword in content_tests:
-        try:
-            resp = requests.get(url, timeout=HTTP_TIMEOUT, allow_redirects=True)
-            if resp.status_code == 200 and keyword in resp.text.lower():
-                return True
-        except Exception:
-            continue
-
-    return False
-
-
-def check_network():
-    """
-    综合检测：必须HTTP验证通过才算真正在线。
-    单纯ping通不代表校园网已认证——Captive Portal放行ICMP但拦截HTTP。
-    """
-    # VPN/代理常会屏蔽 ICMP，不能把 ping 失败当成断网依据。
-    if check_network_http():
-        return True
-    return False
 
 
 # ══════════════════════════════════════
@@ -704,7 +639,7 @@ class SZUSrunClient:
 #  断网处理 & 自动重连主逻辑
 # ══════════════════════════════════════
 
-def handle_disconnection(consecutive_failures, cfg):
+def handle_disconnection(consecutive_failures, cfg, status):
     """断网后处理：报警 + SRUN API自动认证重连"""
 
     max_retries = cfg.get("reconnect_retries", 3)
@@ -716,7 +651,9 @@ def handle_disconnection(consecutive_failures, cfg):
     # 蜂鸣报警
     beep(1000, 500)
 
-    if consecutive_failures < 2 or not auto_enabled:
+    if status is NetworkStatus.SIGN_IN_REQUIRED:
+        log(tr('校园网需要登录'))
+    if not should_reconnect(status, consecutive_failures, cfg):
         if consecutive_failures >= 3 and not auto_enabled:
             log(tr('{0}⚠️ 网络持续异常 {1} 次！（自动登录已禁用）{2}', YELLOW, consecutive_failures, RESET))
         return False
@@ -786,11 +723,11 @@ def show_banner():
         user_display = user_display[:3] + "***"  # 脱敏显示
 
     print(f"\n{'='*58}")
-    print(tr('  🎓 深大校园网断网自动重连工具 v4.7'))
+    print(tr('  🎓 深大校园网断网自动重连工具 v4.8'))
     print(tr('  (深澜SRUN认证 · 无需浏览器 · 纯API直连)'))
     print(f"{'='*58}")
     print(tr('  检测间隔: {0}分钟 ({1}秒)', CHECK_INTERVAL // 60, CHECK_INTERVAL))
-    print(tr('  检测方式: Ping + HTTP 双重验证'))
+    print(tr('  检测方式: SRUN 状态与 HTTPS 外网验证'))
     print(tr('  认证系统: 深澜 SRUN @ net.szu.edu.cn'))
     print(tr('  账号:     {0}', user_display or tr('(未设置)')))
     print(tr('  自动重连: {0}', tr('开启') if cfg.get('auto_login_enabled') else tr('关闭')))
@@ -831,25 +768,25 @@ def main(argv=None):
             if sleep_prevention_active:
                 set_system_sleep_prevention(True)
 
-            is_online = check_network()
+            status = probe_network()
 
-            if is_online:
+            if status is NetworkStatus.ONLINE:
                 log(tr('{0}✅ 网络正常{1}', GREEN, RESET))
                 consecutive_failures = 0
             else:
                 consecutive_failures += 1
-                recovered = handle_disconnection(consecutive_failures, cfg)
+                recovered = handle_disconnection(consecutive_failures, cfg, status)
                 if recovered:
                     consecutive_failures = 0
 
-            # 下次检测时间
+            delay = next_check_delay(CHECK_INTERVAL, status, consecutive_failures, cfg)
             next_time = datetime.datetime.now() + datetime.timedelta(
-                seconds=CHECK_INTERVAL
+                seconds=delay
             )
             log(tr('{0}💤 下次检测: {1}{2}', CYAN, next_time.strftime('%H:%M:%S'), RESET))
             print("-" * 52)
 
-            time.sleep(CHECK_INTERVAL)
+            time.sleep(delay)
     except KeyboardInterrupt:
         log(tr('\n{0}🛑 用户手动停止监控{1}', YELLOW, RESET))
         log(tr('{0}日志已保存至: {1}{2}', CYAN, os.path.abspath(LOG_FILE), RESET))
